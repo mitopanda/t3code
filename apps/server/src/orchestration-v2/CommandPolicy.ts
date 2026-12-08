@@ -6,6 +6,7 @@ import {
   type OrchestrationV2GoalCommand,
   type OrchestrationV2ProviderGoalStatus,
   type OrchestrationV2Run,
+  type OrchestrationV2RuntimeRequest,
   OrchestrationV2ThreadProjection,
   ProviderInstanceId,
   ThreadId,
@@ -142,6 +143,14 @@ export function resolveMessageDispatchIntent(
   return turns !== undefined && !turns.supportsActiveSteering && providerSwitchWaitsForTurn(turns)
     ? { type: "queue_after_active" }
     : mode;
+}
+
+/** A pending request its turn waits on; a question answered by a new message waits on nothing. */
+export function isBlockingRuntimeRequest(request: OrchestrationV2RuntimeRequest): boolean {
+  return (
+    request.status === "pending" &&
+    (request.kind !== "user_input" || request.responseCapability.type !== "message")
+  );
 }
 
 /** A run that still owns the thread's provider turn. */
