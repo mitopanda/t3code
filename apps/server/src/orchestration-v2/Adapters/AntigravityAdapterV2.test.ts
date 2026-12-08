@@ -1839,6 +1839,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
   let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
   let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+  let elicit: Parameters<RuntimeService["handleElicitation"]>[0] | undefined;
   const send = (update: EffectAcpSchema.SessionUpdate) =>
     sessionUpdate === undefined
       ? Effect.die("the adapter must handle session updates")
@@ -1898,6 +1899,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             Effect.sync(() => {
               requestPermission = handler;
             }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+          handleElicitation: (handler) =>
+            Effect.sync(() => {
+              elicit = handler;
+            }).pipe(Effect.andThen(runtime.handleElicitation(handler))),
           prompt: (payload, promptOptions) =>
             Effect.gen(function* () {
               prompts.push({ prompt: payload.prompt, released: promptOptions?.released });
@@ -2139,6 +2144,8 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       requestPermission === undefined
         ? Effect.die("the adapter must handle permission requests")
         : requestPermission(...args),
+    elicit: (...args: Parameters<NonNullable<typeof elicit>>) =>
+      elicit === undefined ? Effect.die("the adapter must handle elicitations") : elicit(...args),
     cancels: () => cancels,
     prompts,
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
@@ -2656,6 +2663,61 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       );
       assert.notInclude(subagentStatuses, "interrupted");
       assert.equal(subagentStatuses.at(-1), "idle");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: a steer prompt made agy cancel the ask_question it waited on and fail the turn
+  it.effect("declines a steer while agy waits on an ask_question answer", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand({}, undefined, {
+        agentVersion: "1.5.11",
+        holdsFirstPrompt: false,
+      });
+      const { session, providerThread, startTurn, until } = opened;
+      yield* startTurn(1, false);
+      const question = yield* opened
+        .elicit(
+          {
+            sessionId: "mock-session-1",
+            mode: "form",
+            message: "The agent has 1 question.",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                q1: { type: "string", title: "Ship it?", oneOf: [{ const: "1", title: "Yes" }] },
+                q1_other: { type: "string", title: "Other" },
+              },
+            },
+          },
+          { requestId: "elicitation-1", method: "elicitation/create" },
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const asked = yield* until((event) => event.type === "runtime_request.updated");
+      const providerTurnId = asked.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0]!;
+
+      const steer = yield* session
+        .steerTurn({
+          threadId: ThreadId.make("thread-antigravity-wake"),
+          runId: RunId.make("run-antigravity-wake-1"),
+          providerThread,
+          providerTurnId,
+          message: {
+            messageId: MessageId.make("message-antigravity-question-steer"),
+            text: "Delegated task finished",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+          },
+        })
+        .pipe(Effect.exit);
+      assert.lengthOf(opened.prompts, 1, "the steer prompt reached agy during its question");
+      assert.equal(
+        Exit.isFailure(steer) && Option.getOrUndefined(Exit.findErrorOption(steer))?._tag,
+        "ProviderAdapterSteerDeclinedError",
+      );
+      assert.isUndefined(question.pollUnsafe(), "the question stopped waiting for its answer");
     }).pipe(Effect.provide(layerSession)),
   );
 
